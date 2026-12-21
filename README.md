@@ -1,5 +1,11 @@
 # LLM Gateway with Smart Fallbacks
 
+[![CI](https://github.com/kaltha34/llm-fallback-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/kaltha34/llm-fallback-gateway/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](https://docs.docker.com/compose/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A production-ready, OpenAI-compatible multi-provider LLM proxy (`POST /v1/chat/completions`) built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.0 async + Alembic)**, **Redis 7**, **OpenTelemetry**, **Prometheus**, and **Grafana**.
 
 ## Key Features
@@ -11,6 +17,38 @@ A production-ready, OpenAI-compatible multi-provider LLM proxy (`POST /v1/chat/c
 - **Exact & Semantic Response Caching**: Redis-backed normalized prompt SHA-256 exact cache + cosine-similarity n-gram semantic cache for low-temperature prompts (`Cache-Control: no-cache` or `X-Cache-Bypass: true` to bypass).
 - **Smart Failover & Circuit Breakers**: Automatic retries with exponential backoff + jitter and provider failover on `429`, `5xx`, timeouts, and connection errors, protected by per-provider `CLOSED / OPEN / HALF_OPEN` circuit breakers.
 - **Full Audit Logging & Observability**: Every request logged to PostgreSQL (`request_logs`), OpenTelemetry tracing, Prometheus `/metrics`, and an auto-provisioned Grafana dashboard.
+
+---
+
+## Architecture & System Design
+
+### High-Level System Architecture
+![High-Level System Architecture](docs/diagrams/system_architecture.jpg)
+
+### Chat Completion Request Lifecycle
+![Chat Completion Request Lifecycle](docs/diagrams/request_lifecycle.jpg)
+
+### Circuit Breaker & Failover State Machine
+![Circuit Breaker & Failover State Machine](docs/diagrams/circuit_breaker.jpg)
+
+### Database Schema (ERD)
+![Database Schema ERD](docs/diagrams/database_erd.jpg)
+
+### Docker Compose Deployment & Observability Topology
+![Docker Compose Deployment & Observability Topology](docs/diagrams/deployment_topology.jpg)
+
+---
+
+## Live Observability & Benchmark Results
+
+### Grafana Observability Dashboard (72.5% Cache Hit Ratio, Multi-Team Spend & Circuit Breakers)
+![Grafana Observability Dashboard](docs/screenshots/grafana_dashboard.png)
+
+### Redis Exact Cache Speedup (`799.59 ms` → `11.5 ms`, ~69× Faster at \$0 Cost)
+![Exact Cache Speedup](docs/screenshots/cache_speedup.png)
+
+### Atomic Redis Lua Token-Bucket Rate Limiting (`200 OK` → `429 Too Many Requests`)
+![Token Bucket Rate Limiter](docs/screenshots/rate_limit_429.png)
 
 ---
 
@@ -91,9 +129,42 @@ curl -H "X-Admin-Key: lgw_admin_dev_secret_change_me" \
 
 ---
 
+## Gateway Response Headers & Error Codes
+
+Every response from `POST /v1/chat/completions` includes operational headers for debugging and tracing:
+
+| Header | Description |
+| --- | --- |
+| `X-Request-ID` | Unique correlation ID logged in PostgreSQL (`request_logs`) |
+| `X-Gateway-Provider` | Upstream provider that served the request (`openai`, `anthropic`, `gemini`, `ollama`) |
+| `X-Gateway-Model` | Concrete model returned by the provider |
+| `X-Gateway-Cache` | `MISS`, `HIT-EXACT`, or `HIT-SEMANTIC` |
+| `X-Gateway-Fallback` | `true` if automatic failover occurred, otherwise `false` |
+| `X-Gateway-Cost-USD` | Estimated USD cost calculated from token usage (`0.00000000` on cache hit) |
+| `X-RateLimit-Limit` / `Remaining` | Team RPM limit and remaining burst tokens |
+| `X-Process-Time-Ms` | End-to-end gateway latency in milliseconds |
+
+| Status Code | Meaning |
+| --- | --- |
+| `401 Unauthorized` | Missing, invalid, revoked, or expired API key |
+| `402 Payment Required` | Team monthly USD budget cap reached |
+| `429 Too Many Requests` | Team token-bucket rate limit exceeded (`Retry-After` header included) |
+| `502 Bad Gateway` | All configured upstream providers failed |
+
+---
+
 ## Running Tests Locally
 
 ```bash
 pip install -r requirements.txt
 pytest -v
 ```
+
+---
+
+## Project Documentation & Governance
+
+- [CHANGELOG.md](CHANGELOG.md) — Version history and release notes
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Local development setup, testing, and PR guidelines
+- [SECURITY.md](SECURITY.md) — API key hygiene and vulnerability reporting
+- [LICENSE](LICENSE) — MIT License
