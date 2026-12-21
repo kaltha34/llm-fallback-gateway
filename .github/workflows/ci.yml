@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "documentation"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    name: Lint, Validate & Pytest (Python 3.11)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check (Python, YAML, JSON)
+        run: |
+          python -m compileall -q app tests
+          python -c "import json, yaml; json.load(open('monitoring/grafana/dashboards/llm_gateway.json')); yaml.safe_load(open('docker-compose.yml')); yaml.safe_load(open('monitoring/prometheus.yml'))"
+
+      - name: Verify Alembic migration
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./ci_migration_check.db
+        run: |
+          alembic upgrade head
+          rm -f ci_migration_check.db
+
+      - name: Run unit & integration tests
+        run: pytest -v
