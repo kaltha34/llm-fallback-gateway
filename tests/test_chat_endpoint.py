@@ -259,3 +259,52 @@ async def test_chat_skips_cache_for_tool_messages(
     assert r1.status_code == 200 and r1.headers["X-Gateway-Cache"] == "MISS"
     assert r2.status_code == 200 and r2.headers["X-Gateway-Cache"] == "MISS"
     assert openai_mock.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_enforces_tpm_limit_returns_429(
+    async_client: httpx.AsyncClient,
+    test_team_and_key: tuple[Team, str],
+    db_session: AsyncSession,
+):
+    team, raw_key = test_team_and_key
+    team.rpm_limit = 100
+    team.tpm_limit = 50  # Very low TPM cap
+    await db_session.commit()
+
+    resp = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {raw_key}"},
+        json={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "word " * 100}],
+        },
+    )
+    assert resp.status_code == 429
+    assert resp.json()["detail"]["error"]["type"] == "tpm_rate_limit_error"
+    assert "X-RateLimit-TPM-Limit" in resp.headers
+
+
+def test_json_log_formatter_emits_structured_json():
+    import json
+    import logging
+
+    from app.core.logging import JsonLogFormatter
+
+    formatter = JsonLogFormatter()
+    record = logging.LogRecord(
+        name="llm-gateway",
+        level=logging.INFO,
+        pathname="main.py",
+        lineno=10,
+        msg="http_request",
+        args=(),
+        exc_info=None,
+    )
+    record.request_id = "req-abc123"
+    record.latency_ms = 12.5
+    parsed = json.loads(formatter.format(record))
+    assert parsed["message"] == "http_request"
+    assert parsed["request_id"] == "req-abc123"
+    assert parsed["latency_ms"] == 12.5
+    assert parsed["level"] == "INFO"

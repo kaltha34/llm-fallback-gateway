@@ -4,7 +4,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from app.core.telemetry import (
     CIRCUIT_BREAKER_STATE,
@@ -30,20 +30,66 @@ class CircuitState(enum.Enum):
 
 @dataclass
 class CircuitBreaker:
-    """Per-provider circuit breaker with failure threshold and recovery window."""
+    """Per-provider circuit breaker with optional Redis-backed distributed state.
+
+    When `redis_client` is provided, state (`state`, `failure_count`, `opened_at`)
+    is synchronized through Redis so multiple gateway replicas share breaker state.
+    Falls back cleanly to in-memory state if Redis is unavailable or omitted.
+    """
 
     provider_name: str
     failure_threshold: int = 5
     recovery_seconds: float = 30.0
+    redis_client: Any = None
+    key_prefix: str = "llm_gateway:cb"
     state: CircuitState = CircuitState.CLOSED
     failure_count: int = 0
     opened_at: float = 0.0
+
+    def _redis_key(self) -> str:
+        return f"{self.key_prefix}:{self.provider_name}"
+
+    async def _sync_from_redis(self) -> None:
+        if self.redis_client is None:
+            return
+        try:
+            data = await self.redis_client.hgetall(self._redis_key())
+            if not data:
+                return
+            state_val = int(data.get("state", 0))
+            self.state = CircuitState(state_val)
+            self.failure_count = int(data.get("failure_count", 0))
+            self.opened_at = float(data.get("opened_at", 0.0))
+            self._emit_metric()
+        except Exception as exc:
+            logger.debug("CircuitBreaker Redis sync read skipped: %s", exc)
+
+    async def _sync_to_redis(self) -> None:
+        if self.redis_client is None:
+            return
+        try:
+            key = self._redis_key()
+            ttl = max(120, int(self.recovery_seconds * 4))
+            await self.redis_client.hset(
+                key,
+                mapping={
+                    "state": str(self.state.value),
+                    "failure_count": str(self.failure_count),
+                    "opened_at": str(self.opened_at),
+                },
+            )
+            await self.redis_client.expire(key, ttl)
+        except Exception as exc:
+            logger.debug("CircuitBreaker Redis sync write skipped: %s", exc)
+
+    def _now(self) -> float:
+        return time.time() if self.redis_client is not None else time.monotonic()
 
     def allow_request(self) -> bool:
         if self.state == CircuitState.CLOSED:
             return True
         if self.state == CircuitState.OPEN:
-            if (time.monotonic() - self.opened_at) >= self.recovery_seconds:
+            if (self._now() - self.opened_at) >= self.recovery_seconds:
                 self.state = CircuitState.HALF_OPEN
                 self._emit_metric()
                 return True
@@ -51,10 +97,23 @@ class CircuitBreaker:
         # HALF_OPEN: allow probe request
         return True
 
+    async def allow_request_async(self) -> bool:
+        await self._sync_from_redis()
+        prev_state = self.state
+        allowed = self.allow_request()
+        if self.state != prev_state:
+            await self._sync_to_redis()
+        return allowed
+
     def record_success(self) -> None:
         self.failure_count = 0
         self.state = CircuitState.CLOSED
+        self.opened_at = 0.0
         self._emit_metric()
+
+    async def record_success_async(self) -> None:
+        self.record_success()
+        await self._sync_to_redis()
 
     def record_failure(self) -> None:
         self.failure_count += 1
@@ -63,8 +122,13 @@ class CircuitBreaker:
             or self.failure_count >= self.failure_threshold
         ):
             self.state = CircuitState.OPEN
-            self.opened_at = time.monotonic()
+            self.opened_at = self._now()
         self._emit_metric()
+
+    async def record_failure_async(self) -> None:
+        await self._sync_from_redis()
+        self.record_failure()
+        await self._sync_to_redis()
 
     def _emit_metric(self) -> None:
         CIRCUIT_BREAKER_STATE.labels(provider=self.provider_name).set(self.state.value)
@@ -76,6 +140,7 @@ class CircuitBreaker:
             "failure_count": self.failure_count,
             "failure_threshold": self.failure_threshold,
             "recovery_seconds": self.recovery_seconds,
+            "distributed": self.redis_client is not None,
         }
 
 
@@ -116,17 +181,20 @@ class FallbackRouter:
         failure_threshold: int = 5,
         recovery_seconds: float = 30.0,
         timeout_seconds: float = 30.0,
+        redis_client: Any = None,
     ) -> None:
         self.providers = providers
         self.default_chain = default_chain
         self.max_retries_per_provider = max_retries_per_provider
         self.retry_base_delay_seconds = retry_base_delay_seconds
         self.timeout_seconds = timeout_seconds
+        self.redis_client = redis_client
         self.circuit_breakers: dict[str, CircuitBreaker] = {
             name: CircuitBreaker(
                 provider_name=name,
                 failure_threshold=failure_threshold,
                 recovery_seconds=recovery_seconds,
+                redis_client=redis_client,
             )
             for name in providers
         }
@@ -201,7 +269,7 @@ class FallbackRouter:
                     last_failure_reason = reason
                     continue
 
-                if not breaker.allow_request():
+                if not await breaker.allow_request_async():
                     reason = "circuit_open"
                     errors.append(f"{candidate.provider}: circuit breaker open")
                     logger.warning("Skipping %s because circuit breaker is OPEN", candidate.provider)
@@ -230,7 +298,7 @@ class FallbackRouter:
                                 model=candidate.model,
                                 timeout=self.timeout_seconds,
                             )
-                            breaker.record_success()
+                            await breaker.record_success_async()
                             fallback_used = candidate.provider != primary_provider or idx > 0
                             root_span.set_attribute("llm.provider_used", candidate.provider)
                             root_span.set_attribute("llm.fallback_used", fallback_used)
@@ -256,7 +324,7 @@ class FallbackRouter:
                                 exc.reason,
                                 exc.message,
                             )
-                            breaker.record_failure()
+                            await breaker.record_failure_async()
                             if not exc.retryable:
                                 break
                             if retry < self.max_retries_per_provider:

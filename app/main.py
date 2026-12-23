@@ -12,6 +12,7 @@ from app.api.health import router as health_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.chat import router as chat_router
 from app.core.config import get_settings
+from app.core.logging import configure_logging
 from app.core.telemetry import setup_telemetry
 from app.db.session import dispose_engine, get_engine
 from app.services.budget_guard import BudgetGuard
@@ -24,10 +25,9 @@ from app.services.rate_limiter import TokenBucketRateLimiter
 from app.services.router import FallbackRouter
 
 settings = get_settings()
-
-logging.basicConfig(
-    level=getattr(logging, settings.log_level.upper(), logging.INFO),
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+configure_logging(
+    level=settings.log_level,
+    json_logs=(settings.app_env != "local_text"),
 )
 logger = logging.getLogger("llm-gateway")
 
@@ -101,6 +101,7 @@ async def lifespan(app: FastAPI):
         failure_threshold=cfg.circuit_breaker_failure_threshold,
         recovery_seconds=cfg.circuit_breaker_recovery_seconds,
         timeout_seconds=cfg.provider_timeout_seconds,
+        redis_client=redis_client,
     )
 
     logger.info("LLM Gateway started (env=%s)", cfg.app_env)
@@ -137,6 +138,18 @@ def create_app() -> FastAPI:
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
         response.headers.setdefault("X-Request-ID", request_id)
         response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+        logger.info(
+            "http_request",
+            extra={
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "latency_ms": elapsed_ms,
+                "provider": response.headers.get("X-Gateway-Provider"),
+                "cache": response.headers.get("X-Gateway-Cache"),
+            },
+        )
         return response
 
     @app.get("/metrics", include_in_schema=False)
