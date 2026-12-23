@@ -240,3 +240,62 @@ async def test_gemini_adapter_vertex_express_key_translation():
     assert resp.usage.prompt_tokens == 14
     assert resp.usage.completion_tokens == 6
     assert resp.usage.total_tokens == 20
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_distributed_circuit_breaker_shares_state_across_replicas(fake_redis):
+    openai_route = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(500, text="Server Error")
+    )
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_replica",
+                "model": "claude-3-5-haiku-latest",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Anthropic healthy"}],
+                "usage": {"input_tokens": 5, "output_tokens": 5},
+            },
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        providers = {
+            "openai": OpenAIProviderAdapter(client=client, api_key="sk-test"),
+            "anthropic": AnthropicProviderAdapter(client=client, api_key="sk-ant-test"),
+        }
+        replica_a = FallbackRouter(
+            providers=providers,
+            default_chain=["openai:gpt-4o-mini", "anthropic:claude-3-5-haiku-latest"],
+            max_retries_per_provider=0,
+            failure_threshold=2,
+            recovery_seconds=60.0,
+            redis_client=fake_redis,
+        )
+        replica_b = FallbackRouter(
+            providers=providers,
+            default_chain=["openai:gpt-4o-mini", "anthropic:claude-3-5-haiku-latest"],
+            max_retries_per_provider=0,
+            failure_threshold=2,
+            recovery_seconds=60.0,
+            redis_client=fake_redis,
+        )
+
+        req = ChatCompletionRequest(
+            model="gpt-4o-mini",
+            messages=[ChatMessage(role="user", content="Hello")],
+        )
+
+        # Replica A trips OpenAI breaker after 2 failures
+        await replica_a.route(req)
+        await replica_a.route(req)
+        assert replica_a.circuit_breakers["openai"].state == CircuitState.OPEN
+        assert openai_route.call_count == 2
+
+        # Replica B immediately sees OPEN state from shared Redis and skips OpenAI
+        res_b = await replica_b.route(req)
+        assert res_b.provider_used == "anthropic"
+        assert replica_b.circuit_breakers["openai"].state == CircuitState.OPEN
+        assert openai_route.call_count == 2

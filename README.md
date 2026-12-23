@@ -12,10 +12,10 @@ A production-ready, OpenAI-compatible multi-provider LLM proxy (`POST /v1/chat/c
 
 - **Single OpenAI-Compatible API** (`POST /v1/chat/completions`) routing across **OpenAI / Groq**, **Anthropic** (Messages API transparently translated to OpenAI format), **Google Gemini**, and local **Ollama**.
 - **Per-Team Authentication**: SHA-256 hashed API keys (`Authorization: Bearer <key>` or `X-API-Key`), expiration checks, revocation, and admin CRUD endpoints.
-- **Atomic Token-Bucket Rate Limiting**: Redis Lua script enforcing per-team RPM + burst capacity with standard `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining` headers.
+- **Atomic RPM & TPM Rate Limiting**: Redis Lua token-bucket scripts enforcing both per-team requests-per-minute (`rpm_limit`) and tokens-per-minute (`tpm_limit`) with `Retry-After`, `X-RateLimit-*`, and `X-RateLimit-TPM-*` headers.
 - **Monthly USD Budget Guard**: Per-team spend caps with automatic `YYYY-MM` month rollover and atomic SQL spend updates.
 - **Multi-Tenant Exact & Semantic Response Caching**: Redis-backed normalized prompt SHA-256 exact cache + cosine-similarity n-gram semantic cache for low-temperature prompts, scoped by `team_id` + hashed `user` ID to prevent cross-user leakage. Automatically skips caching for `role: "tool"` messages and supports `Cache-Control: no-cache` / `X-Cache-Bypass: true`.
-- **Smart Failover & Circuit Breakers**: Automatic retries with exponential backoff + jitter and provider failover on `429`, `5xx`, timeouts, and connection errors, protected by per-provider `CLOSED / OPEN / HALF_OPEN` circuit breakers.
+- **Smart Failover & Distributed Circuit Breakers**: Automatic retries with exponential backoff + jitter and provider failover on `429`, `5xx`, timeouts, and connection errors, backed by Redis-synchronized `CLOSED / OPEN / HALF_OPEN` circuit breakers for stateless horizontal scaling.
 - **Full Audit Logging & Observability**: Every request logged to PostgreSQL (`request_logs`), OpenTelemetry tracing, Prometheus `/metrics`, and an auto-provisioned Grafana dashboard.
 
 ---
@@ -142,6 +142,7 @@ Every response from `POST /v1/chat/completions` includes operational headers for
 | `X-Gateway-Fallback` | `true` if automatic failover occurred, otherwise `false` |
 | `X-Gateway-Cost-USD` | Estimated USD cost calculated from token usage (`0.00000000` on cache hit) |
 | `X-RateLimit-Limit` / `Remaining` | Team RPM limit and remaining burst tokens |
+| `X-RateLimit-TPM-Limit` / `Remaining` | Team TPM limit and remaining token-per-minute budget |
 | `X-Process-Time-Ms` | End-to-end gateway latency in milliseconds |
 
 | Status Code | Meaning |
@@ -153,11 +154,16 @@ Every response from `POST /v1/chat/completions` includes operational headers for
 
 ---
 
-## Running Tests Locally
+## Running Tests & Load Benchmarks
 
 ```bash
 pip install -r requirements.txt
 pytest -v
+
+# Run async load benchmark against a running gateway
+python loadtest/benchmark.py --requests 60 --concurrency 15 \
+  --api-key lgw_live_platform_demo_key_001 \
+  --model openai:openai/gpt-oss-20b
 ```
 
 ---

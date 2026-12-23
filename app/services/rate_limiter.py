@@ -2,6 +2,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from redis.asyncio import Redis
 
@@ -143,3 +144,27 @@ class TokenBucketRateLimiter:
                 retry_after_seconds=5.0,
                 reset_after_seconds=5.0,
             )
+
+    async def check_tpm_limit(
+        self,
+        subject_id: str,
+        tpm_limit: int,
+        estimated_tokens: int,
+        now_ms: int | None = None,
+    ) -> RateLimitResult:
+        """Enforce Tokens-Per-Minute (TPM) budget using the same atomic Lua token bucket."""
+        cost = max(1, int(estimated_tokens))
+        return await self.check_rate_limit(
+            subject_id=f"tpm:{subject_id}",
+            rpm_limit=tpm_limit,
+            cost=cost,
+            now_ms=now_ms,
+        )
+
+
+def estimate_request_tokens(messages: list[Any], max_tokens: int | None = None) -> int:
+    """Fast heuristic token estimator (~4 chars/token + message framing overhead)."""
+    prompt_chars = sum(len(getattr(m, "content", "") or "") for m in messages)
+    prompt_est = max(1, (prompt_chars // 4) + (4 * len(messages)))
+    completion_est = min(max_tokens, 512) if max_tokens else 64
+    return prompt_est + completion_est

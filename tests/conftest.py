@@ -32,6 +32,7 @@ class InMemoryRedis:
     def __init__(self) -> None:
         self._kv: dict[str, tuple[str, float | None]] = {}
         self._lists: dict[str, list[str]] = {}
+        self._hashes: dict[str, dict[str, str]] = {}
         self._buckets: dict[str, tuple[float, float]] = {}
 
     async def ping(self) -> bool:
@@ -57,6 +58,17 @@ class InMemoryRedis:
         if end == -1:
             return items[start:]
         return items[start : end + 1]
+
+    async def hgetall(self, key: str) -> dict[str, str]:
+        return dict(self._hashes.get(key, {}))
+
+    async def hset(self, key: str, mapping: dict[str, str]) -> int:
+        target = self._hashes.setdefault(key, {})
+        target.update({str(k): str(v) for k, v in mapping.items()})
+        return len(mapping)
+
+    async def expire(self, key: str, ttl: int) -> bool:
+        return True
 
     def pipeline(self) -> "_InMemoryPipeline":
         return _InMemoryPipeline(self)

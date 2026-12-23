@@ -26,7 +26,7 @@ from app.services.providers.base import (
     ChatCompletionResponse,
     ProviderBadRequestError,
 )
-from app.services.rate_limiter import TokenBucketRateLimiter
+from app.services.rate_limiter import TokenBucketRateLimiter, estimate_request_tokens
 from app.services.router import AllProvidersFailedError, FallbackRouter
 
 logger = logging.getLogger(__name__)
@@ -127,6 +127,58 @@ async def create_chat_completion(
                     "message": "Rate limit exceeded. Please retry later.",
                     "type": "rate_limit_error",
                     "retry_after_seconds": rl_result.retry_after_seconds,
+                }
+            },
+        )
+
+    # 1b. Token-per-minute (TPM) rate limiting
+    estimated_tokens = estimate_request_tokens(payload.messages, payload.max_tokens)
+    tpm_result = await rate_limiter.check_tpm_limit(
+        subject_id=str(team.id),
+        tpm_limit=team.tpm_limit,
+        estimated_tokens=estimated_tokens,
+    )
+    response.headers["X-RateLimit-TPM-Limit"] = str(tpm_result.limit)
+    response.headers["X-RateLimit-TPM-Remaining"] = str(tpm_result.remaining)
+
+    if not tpm_result.allowed:
+        RATE_LIMIT_REJECTIONS_TOTAL.labels(team=team.name).inc()
+        REQUESTS_TOTAL.labels(
+            team=team.name,
+            provider="none",
+            model=payload.model,
+            status="429",
+            cache_hit="false",
+            fallback_used="false",
+        ).inc()
+        db.add(
+            RequestLog(
+                request_id=request_id,
+                team_id=team.id,
+                api_key_id=auth.api_key.id,
+                requested_model=payload.model,
+                provider_used="none",
+                model_used=payload.model,
+                status_code=429,
+                latency_ms=round((time.perf_counter() - start_time) * 1000, 2),
+                error_message="Token-per-minute (TPM) rate limit exceeded",
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={
+                "Retry-After": str(max(1, int(tpm_result.retry_after_seconds + 0.999))),
+                "X-RateLimit-TPM-Limit": str(tpm_result.limit),
+                "X-RateLimit-TPM-Remaining": "0",
+                "X-Request-ID": request_id,
+            },
+            detail={
+                "error": {
+                    "message": "Token-per-minute (TPM) rate limit exceeded. Please retry later.",
+                    "type": "tpm_rate_limit_error",
+                    "estimated_tokens": estimated_tokens,
+                    "retry_after_seconds": tpm_result.retry_after_seconds,
                 }
             },
         )
