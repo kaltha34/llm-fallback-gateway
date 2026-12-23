@@ -27,9 +27,28 @@ def build_prompt_text(request: ChatCompletionRequest) -> str:
     return "\n".join(parts)
 
 
+def resolve_user_scope(request: ChatCompletionRequest) -> str:
+    """Derive a privacy-preserving per-user cache namespace from OpenAI's `user` field."""
+    if request.user and request.user.strip():
+        digest = hashlib.sha256(request.user.strip().encode("utf-8")).hexdigest()[:16]
+        return f"user_{digest}"
+    return "shared"
+
+
+def is_cacheable_request(request: ChatCompletionRequest) -> bool:
+    """Skip caching for streaming requests or conversations containing dynamic tool outputs."""
+    if request.stream:
+        return False
+    if any(m.role == "tool" for m in request.messages):
+        return False
+    return True
+
+
 def compute_exact_cache_key(team_id: str, request: ChatCompletionRequest) -> str:
-    """Compute deterministic SHA-256 cache key from normalized prompt & generation params."""
+    """Compute deterministic SHA-256 cache key scoped by team_id and optional user."""
+    user_scope = resolve_user_scope(request)
     canonical = {
+        "user_scope": user_scope,
         "model": request.model.strip().lower(),
         "messages": [
             {"role": m.role, "content": normalize_text(m.content)}
@@ -43,7 +62,7 @@ def compute_exact_cache_key(team_id: str, request: ChatCompletionRequest) -> str
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    return f"llm_gateway:cache:exact:{team_id}:{digest}"
+    return f"llm_gateway:cache:exact:{team_id}:{user_scope}:{digest}"
 
 
 def compute_text_vector(text: str) -> dict[str, float]:
@@ -96,15 +115,16 @@ class ResponseCache:
         self.semantic_threshold = semantic_threshold
         self.semantic_max_entries = semantic_max_entries
 
-    def _semantic_index_key(self, team_id: str, model: str) -> str:
-        return f"llm_gateway:cache:semantic:{team_id}:{model.strip().lower()}"
+    def _semantic_index_key(self, team_id: str, user_scope: str, model: str) -> str:
+        return f"llm_gateway:cache:semantic:{team_id}:{user_scope}:{model.strip().lower()}"
 
     async def get(
         self, team_id: str, request: ChatCompletionRequest
     ) -> Optional[CacheLookupResult]:
-        if not self.enabled or request.stream:
+        if not self.enabled or not is_cacheable_request(request):
             return None
 
+        user_scope = resolve_user_scope(request)
         exact_key = compute_exact_cache_key(team_id, request)
         try:
             raw = await self.redis.get(exact_key)
@@ -123,7 +143,7 @@ class ResponseCache:
             if self.semantic_enabled and (request.temperature is None or request.temperature <= 0.2):
                 query_vec = compute_text_vector(build_prompt_text(request))
                 if query_vec:
-                    index_key = self._semantic_index_key(team_id, request.model)
+                    index_key = self._semantic_index_key(team_id, user_scope, request.model)
                     entries = await self.redis.lrange(index_key, 0, self.semantic_max_entries - 1)
                     best_score = 0.0
                     best_entry: Optional[dict] = None
@@ -163,9 +183,10 @@ class ResponseCache:
         provider_used: str,
         model_used: str,
     ) -> None:
-        if not self.enabled or request.stream:
+        if not self.enabled or not is_cacheable_request(request):
             return
 
+        user_scope = resolve_user_scope(request)
         exact_key = compute_exact_cache_key(team_id, request)
         record = {
             "response": response.model_dump(),
@@ -178,7 +199,7 @@ class ResponseCache:
             if self.semantic_enabled and (request.temperature is None or request.temperature <= 0.2):
                 vec = compute_text_vector(build_prompt_text(request))
                 if vec:
-                    index_key = self._semantic_index_key(team_id, request.model)
+                    index_key = self._semantic_index_key(team_id, user_scope, request.model)
                     semantic_record = {**record, "vector": vec}
                     pipe = self.redis.pipeline()
                     pipe.lpush(index_key, json.dumps(semantic_record))
