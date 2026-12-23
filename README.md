@@ -10,11 +10,11 @@ A production-ready, OpenAI-compatible multi-provider LLM proxy (`POST /v1/chat/c
 
 ## Key Features
 
-- **Single OpenAI-Compatible API** (`POST /v1/chat/completions`) routing across **OpenAI**, **Anthropic** (Messages API transparently translated to OpenAI format), and local **Ollama**.
+- **Single OpenAI-Compatible API** (`POST /v1/chat/completions`) routing across **OpenAI / Groq**, **Anthropic** (Messages API transparently translated to OpenAI format), **Google Gemini**, and local **Ollama**.
 - **Per-Team Authentication**: SHA-256 hashed API keys (`Authorization: Bearer <key>` or `X-API-Key`), expiration checks, revocation, and admin CRUD endpoints.
 - **Atomic Token-Bucket Rate Limiting**: Redis Lua script enforcing per-team RPM + burst capacity with standard `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining` headers.
 - **Monthly USD Budget Guard**: Per-team spend caps with automatic `YYYY-MM` month rollover and atomic SQL spend updates.
-- **Exact & Semantic Response Caching**: Redis-backed normalized prompt SHA-256 exact cache + cosine-similarity n-gram semantic cache for low-temperature prompts (`Cache-Control: no-cache` or `X-Cache-Bypass: true` to bypass).
+- **Multi-Tenant Exact & Semantic Response Caching**: Redis-backed normalized prompt SHA-256 exact cache + cosine-similarity n-gram semantic cache for low-temperature prompts, scoped by `team_id` + hashed `user` ID to prevent cross-user leakage. Automatically skips caching for `role: "tool"` messages and supports `Cache-Control: no-cache` / `X-Cache-Bypass: true`.
 - **Smart Failover & Circuit Breakers**: Automatic retries with exponential backoff + jitter and provider failover on `429`, `5xx`, timeouts, and connection errors, protected by per-provider `CLOSED / OPEN / HALF_OPEN` circuit breakers.
 - **Full Audit Logging & Observability**: Every request logged to PostgreSQL (`request_logs`), OpenTelemetry tracing, Prometheus `/metrics`, and an auto-provisioned Grafana dashboard.
 
