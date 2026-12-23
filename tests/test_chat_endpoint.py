@@ -176,3 +176,86 @@ async def test_chat_enforces_rate_limit_returns_429(
     assert r2.status_code == 200
     assert r3.status_code == 429
     assert "Retry-After" in r3.headers
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_chat_cache_isolates_different_users_within_same_team(
+    async_client: httpx.AsyncClient,
+    test_team_and_key: tuple[Team, str],
+):
+    _, raw_key = test_team_and_key
+    openai_mock = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_ok_payload("Alice's balance is $500")),
+            httpx.Response(200, json=_openai_ok_payload("Bob's balance is $1,200")),
+        ]
+    )
+
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    prompt = [{"role": "user", "content": "What is my account balance?"}]
+
+    # Alice's first request -> MISS
+    r_alice_1 = await async_client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": "gpt-4o-mini", "messages": prompt, "temperature": 0.0, "user": "alice"},
+    )
+    assert r_alice_1.status_code == 200
+    assert r_alice_1.headers["X-Gateway-Cache"] == "MISS"
+    assert r_alice_1.json()["choices"][0]["message"]["content"] == "Alice's balance is $500"
+
+    # Bob sends the exact same prompt on the same team key -> MUST NOT get Alice's cached answer
+    r_bob_1 = await async_client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": "gpt-4o-mini", "messages": prompt, "temperature": 0.0, "user": "bob"},
+    )
+    assert r_bob_1.status_code == 200
+    assert r_bob_1.headers["X-Gateway-Cache"] == "MISS"
+    assert r_bob_1.json()["choices"][0]["message"]["content"] == "Bob's balance is $1,200"
+    assert openai_mock.call_count == 2
+
+    # Alice repeats her request -> HIT-EXACT with Alice's own cached response
+    r_alice_2 = await async_client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": "gpt-4o-mini", "messages": prompt, "temperature": 0.0, "user": "alice"},
+    )
+    assert r_alice_2.status_code == 200
+    assert r_alice_2.headers["X-Gateway-Cache"] == "HIT-EXACT"
+    assert r_alice_2.json()["choices"][0]["message"]["content"] == "Alice's balance is $500"
+    assert openai_mock.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_chat_skips_cache_for_tool_messages(
+    async_client: httpx.AsyncClient,
+    test_team_and_key: tuple[Team, str],
+):
+    _, raw_key = test_team_and_key
+    openai_mock = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_ok_payload("Balance: $500")),
+            httpx.Response(200, json=_openai_ok_payload("Balance: $450")),
+        ]
+    )
+
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    payload = {
+        "model": "gpt-4o-mini",
+        "messages": [
+            {"role": "user", "content": "What is my balance?"},
+            {"role": "tool", "content": '{"balance": 500}'},
+        ],
+        "temperature": 0.0,
+        "user": "alice",
+    }
+
+    r1 = await async_client.post("/v1/chat/completions", headers=headers, json=payload)
+    r2 = await async_client.post("/v1/chat/completions", headers=headers, json=payload)
+
+    assert r1.status_code == 200 and r1.headers["X-Gateway-Cache"] == "MISS"
+    assert r2.status_code == 200 and r2.headers["X-Gateway-Cache"] == "MISS"
+    assert openai_mock.call_count == 2
